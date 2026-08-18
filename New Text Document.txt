@@ -1,0 +1,287 @@
+#!/bin/bash
+echo "🚀 Starting ECB Management System Setup..."
+
+# 1. Create Next.js Project
+echo "📦 Initializing Next.js..."
+npx create-next-app@latest ecb-management --typescript --tailwind --eslint --app --src-dir --use-npm --yes
+cd ecb-management
+
+# 2. Install Core Dependencies
+echo "📦 Installing Dependencies..."
+npm install prisma @prisma/client next-auth@beta @next-auth/prisma-adapter bcryptjs zod recharts jspdf jspdf-autotable xlsx next-intl @tanstack/react-table @tanstack/react-query @hookform/resolvers react-hook-form lucide-react class-variance-authority clsx tailwind-merge
+npm install -D @types/bcryptjs ts-node
+
+# 3. Initialize Prisma & Shadcn UI
+echo "📦 Setting up Database & UI..."
+npx prisma init
+npx shadcn-ui@latest init -y
+npx shadcn-ui@latest add card badge button input progress table sheet -y
+
+# 4. Create Folder Structure
+echo "📁 Creating Folders..."
+mkdir -p src/lib/validations
+mkdir -p src/services/__tests__
+mkdir -p src/actions
+mkdir -p src/components/dashboard
+mkdir -p src/components/layout
+mkdir -p src/components/shared
+mkdir -p src/app/\(dashboard\)/achievements/approvals
+mkdir -p src/app/\(dashboard\)/customers
+mkdir -p src/app/\(dashboard\)/loans/\[id\]/components
+mkdir -p src/app/\(dashboard\)/performance/officers
+mkdir -p src/app/\(dashboard\)/reports
+mkdir -p src/app/\(dashboard\)/admin/audit-logs
+mkdir -p src/app/api/auth/\[...nextauth\]
+mkdir -p src/app/api/dashboard/stats
+mkdir -p src/app/api/cron/check-overdue
+
+# 5. Write Database Schema
+echo "📝 Writing Prisma Schema..."
+cat << 'EOF' > prisma/schema.prisma
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+model Role {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  permissions Json
+  users      User[]
+}
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  passwordHash String
+  roleId       String
+  role         Role      @relation(fields: [roleId], references: [id])
+  isActive     Boolean   @default(true)
+  loans             Loan[]
+  dailyAchievements DailyAchievement[]
+  auditLogs         AuditLog[]
+  notifications     Notification[]
+}
+model Customer {
+  id        String   @id @default(cuid())
+  bpCode    String   @unique
+  name      String
+  nic       String
+  contact   String
+  address   String
+  loans Loan[]
+}
+model Loan {
+  id               String       @id @default(cuid())
+  loanId           String       @unique
+  customerId       String
+  customer         Customer     @relation(fields: [customerId], references: [id])
+  officerId        String
+  officer          User         @relation(fields: [officerId], references: [id])
+  amount           Decimal      @db.Decimal(15, 2)
+  outstandingBalance Decimal    @db.Decimal(15, 2)
+  totalPaid        Decimal      @default(0) @db.Decimal(15, 2)
+  status           String       @default("ACTIVE")
+  category         String       @default("RUNNING")
+  createdAt        DateTime     @default(now())
+  payments Payment[]
+}
+model Payment {
+  id               String   @id @default(cuid())
+  loanId           String
+  loan             Loan     @relation(fields: [loanId], references: [id])
+  paidAmount       Decimal  @db.Decimal(15, 2)
+  remainingBalance Decimal  @db.Decimal(15, 2)
+  paymentDate      DateTime @default(now())
+}
+model DailyAchievement {
+  id          String   @id @default(cuid())
+  officerId   String
+  officer     User     @relation(fields: [officerId], references: [id])
+  date        DateTime
+  nsAccounts  Int      @default(0)
+  abAccounts  Int      @default(0)
+  nsVolume    Decimal  @default(0) @db.Decimal(15, 2)
+  fdVolume    Decimal  @default(0) @db.Decimal(15, 2)
+  abVolume    Decimal  @default(0) @db.Decimal(15, 2)
+  status      String   @default("PENDING")
+  @@unique([officerId, date])
+}
+model MonthlyTarget {
+  id              String   @id @default(cuid())
+  officerId       String?  @unique
+  year            Int
+  month           Int
+  nsAccountTarget Int      @default(15)
+  abAccountTarget Int      @default(15)
+  nsVolumeTarget  Decimal  @default(6500000) @db.Decimal(15, 2)
+  fdVolumeTarget  Decimal  @default(2500000) @db.Decimal(15, 2)
+  abVolumeTarget  Decimal  @default(200000)  @db.Decimal(15, 2)
+  criTarget       Decimal  @default(80)      @db.Decimal(5, 2)
+}
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  action     String
+  module     String
+  recordId   String
+  prevState  Json?
+  newState   Json?
+  createdAt  DateTime @default(now())
+}
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  message   String
+  type      String
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+model SystemSetting {
+  id    String @id @default(cuid())
+  key   String @unique
+  value Json
+}
+EOF
+
+# 6. Write Core Lib Files
+echo "📝 Writing Core Logic..."
+cat << 'EOF' > src/lib/prisma.ts
+import { PrismaClient } from '@prisma/client';
+const globalForPrisma = global as unknown as { prisma: PrismaClient };
+export const prisma = globalForPrisma.prisma || new PrismaClient();
+if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = prisma;
+export default prisma;
+EOF
+
+cat << 'EOF' > src/services/criCalculation.ts
+import prisma from "@/lib/prisma";
+export async function calculateCRI(officerId?: string) {
+  const totalHeads = await prisma.loan.count({ where: { status: { in: ["ACTIVE", "CLOSED"] }, ...(officerId ? { officerId } : {}) } });
+  const completedHeads = await prisma.loan.count({ where: { status: { in: ["ACTIVE", "CLOSED"] }, category: "COMPLETED", ...(officerId ? { officerId } : {}) } });
+  const criPercentage = totalHeads > 0 ? (completedHeads / totalHeads) * 100 : 0;
+  return { totalHeads, completedHeads, criPercentage: Math.round(criPercentage * 100) / 100 };
+}
+EOF
+
+# 7. Write Dashboard UI Components
+echo "🎨 Writing UI Components..."
+cat << 'EOF' > src/components/dashboard/TargetCard.tsx
+import { Progress } from "@/components/ui/progress";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+
+interface TargetCardProps { title: string; target: number; actual: number; prefix?: string; }
+
+export function TargetCard({ title, target, actual, prefix = "" }: TargetCardProps) {
+  const remaining = Math.max(target - actual, 0);
+  const percentage = target > 0 ? (actual / target) * 100 : 0;
+  const clampedPercentage = Math.min(percentage, 100);
+  const status = percentage >= 100 ? "Achieved 🎯" : percentage >= 75 ? "On Track ✅" : "Behind Target ⚠️";
+  const statusColor = percentage >= 100 ? "bg-green-100 text-green-800" : percentage >= 75 ? "bg-blue-100 text-blue-800" : "bg-red-100 text-red-800";
+
+  return (
+    <Card className="shadow-sm hover:shadow-lg transition-shadow border-l-4 border-l-primary">
+      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardTitle className="text-sm font-medium text-muted-foreground">{title}</CardTitle>
+        <Badge className={`${statusColor} border-0`}>{status}</Badge>
+      </CardHeader>
+      <CardContent>
+        <div className="text-2xl font-bold text-slate-900">{prefix}{actual.toLocaleString()}</div>
+        <div className="mt-3 text-xs text-muted-foreground space-y-2">
+          <div className="flex justify-between font-semibold text-slate-700">
+            <span>Target: {prefix}{target.toLocaleString()}</span><span>{percentage.toFixed(1)}%</span>
+          </div>
+          <Progress value={clampedPercentage} className="h-2.5" />
+          <div className="flex justify-between pt-1">
+            <span>Remaining:</span><span className="font-bold text-red-600">{prefix}{remaining.toLocaleString()}</span>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+EOF
+
+cat << 'EOF' > src/components/dashboard/CRICard.tsx
+"use client";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { PieChart, Pie, Cell, ResponsiveContainer } from "recharts";
+
+interface CRICardProps { criPercentage: number; targetCri: number; totalHeads: number; completedHeads: number; }
+
+export function CRICard({ criPercentage, targetCri, totalHeads, completedHeads }: CRICardProps) {
+  const gap = Math.abs(targetCri - criPercentage);
+  const status = criPercentage >= targetCri ? "Achieved" : "Below Target";
+  const statusColor = status === "Achieved" ? "bg-green-100 text-green-800" : "bg-red-100 text-red-800";
+  const chartData = [{ name: "CRI", value: criPercentage }, { name: "Rem", value: 100 - criPercentage }];
+  const COLORS = [status === "Achieved" ? "#16a34a" : "#dc2626", "#e2e8f0"];
+
+  return (
+    <Card className="shadow-sm hover:shadow-lg transition-shadow">
+      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardTitle className="text-sm font-medium text-muted-foreground">CRI (Collection Performance)</CardTitle>
+        <Badge className={`${statusColor} border-0`}>{status}</Badge>
+      </CardHeader>
+      <CardContent className="flex items-center justify-between pt-4">
+        <div className="w-1/2 h-[130px] relative">
+          <ResponsiveContainer width="100%" height="100%">
+            <PieChart><Pie data={chartData} cx="50%" cy="50%" innerRadius={45} outerRadius={65} startAngle={90} endAngle={-270} dataKey="value" stroke="none">
+              {chartData.map((_, index) => (<Cell key={`cell-${index}`} fill={COLORS[index]} />))}
+            </Pie></PieChart>
+          </ResponsiveContainer>
+          <div className="absolute inset-0 flex items-center justify-center flex-col"><span className="text-2xl font-bold text-slate-900">{criPercentage}%</span></div>
+        </div>
+        <div className="w-1/2 text-xs text-muted-foreground space-y-3 pl-6 border-l">
+          <div className="flex justify-between"><span>Total Heads:</span> <span className="font-semibold text-slate-900">{totalHeads}</span></div>
+          <div className="flex justify-between"><span>Completed:</span> <span className="font-semibold text-green-600">{completedHeads}</span></div>
+          <div className="flex justify-between"><span>Target CRI:</span> <span className="font-semibold text-slate-900">{targetCri}%</span></div>
+          <div className="flex justify-between"><span>Gap:</span> <span className={`font-bold ${status === 'Achieved' ? 'text-green-600' : 'text-red-600'}`}>{gap}%</span></div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+EOF
+
+# 8. Write Main Dashboard Page with Mock Data
+echo "📊 Writing Dashboard Page..."
+cat << 'EOF' > src/app/page.tsx
+import { TargetCard } from "@/components/dashboard/TargetCard";
+import { CRICard } from "@/components/dashboard/CRICard";
+
+export default function DashboardPage() {
+  const performanceData = {
+    nsAccounts: { target: 15, actual: 11 }, abAccounts: { target: 15, actual: 18 },
+    nsVolume: { target: 6500000, actual: 4800000 }, fdVolume: { target: 2500000, actual: 2600000 },
+    abVolume: { target: 200000, actual: 85000 }, cri: { percentage: 73.3, target: 80, totalHeads: 30, completedHeads: 22 }
+  };
+
+  return (
+    <div className="p-6 space-y-8 bg-slate-50 min-h-screen">
+      <div className="flex justify-between items-center">
+        <div>
+          <h2 className="text-3xl font-bold tracking-tight text-slate-900">Manager Dashboard</h2>
+          <p className="text-muted-foreground mt-1">Monthly Performance Overview - 2024</p>
+        </div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <TargetCard title="NS Accounts" target={performanceData.nsAccounts.target} actual={performanceData.nsAccounts.actual} />
+        <TargetCard title="AB Accounts" target={performanceData.abAccounts.target} actual={performanceData.abAccounts.actual} />
+        <TargetCard title="NS Volume" target={performanceData.nsVolume.target} actual={performanceData.nsVolume.actual} prefix="Rs. " />
+        <TargetCard title="FD Volume" target={performanceData.fdVolume.target} actual={performanceData.fdVolume.actual} prefix="Rs. " />
+        <TargetCard title="AB Volume" target={performanceData.abVolume.target} actual={performanceData.abVolume.actual} prefix="Rs. " />
+        <CRICard criPercentage={performanceData.cri.percentage} targetCri={performanceData.cri.target} totalHeads={performanceData.cri.totalHeads} completedHeads={performanceData.cri.completedHeads} />
+      </div>
+    </div>
+  );
+}
+EOF
+
+echo "✅ Setup Complete! To start the app, run:"
+echo "cd ecb-management"
+echo "npm run dev"
+echo "Then open http://localhost:3000 in your browser."
